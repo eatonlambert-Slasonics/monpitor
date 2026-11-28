@@ -23,6 +23,16 @@ log = logging.getLogger("monpitor.target")
 TARGET_FILE = os.path.join("monitor", "target")
 STATUS_FILES = {"blackbox": "STATUS.md", "tbot": "STATUS-tbot.md", "whitebox": "STATUS-whitebox.md"}
 REPORT_PREFIX = {"blackbox": "", "tbot": "tbot-", "whitebox": "whitebox-"}
+# One ssh connection to GitHub, reused by every poll. Without this each poll
+# (every few seconds) is a fresh ssh handshake, and GitHub starts refusing them
+# with "Connection closed by remote host" after a day or so.
+GIT_SSH = (
+    "ssh -o BatchMode=yes -o ConnectTimeout=10"
+    " -o ControlMaster=auto -o ControlPersist=10m"
+    " -o ControlPath=~/.ssh/monpitor-%C"
+    " -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+)
+MAX_BACKOFF = 300  # seconds between checks after repeated failures
 TS_RE = re.compile(r"(\d{8}-\d{6})$")
 # run.sh writes "- **State:** Running" (or Deploying) while a pass is going, and
 # Finished / Stopped (blocked) / ... when it ends. "- **Now:** ..." says what it is doing.
@@ -212,6 +222,21 @@ def resolve(repo, text):
     return v
 
 
+def git_env():
+    """git's environment: no prompts, and a shared ssh connection to GitHub."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env.setdefault("GIT_SSH_COMMAND", GIT_SSH)
+    return env
+
+
+def next_delay(poll, failures):
+    """Seconds to wait before the next check: the poll interval, doubling after
+    each failure in a row up to MAX_BACKOFF, so a refusal is not hammered."""
+    if failures <= 0:
+        return poll
+    return min(poll * 2 ** failures, max(poll, MAX_BACKOFF))
+
+
 class TargetWatcher:
     """Keeps the overnight-runs clone fresh and reports View changes."""
 
@@ -227,7 +252,7 @@ class TargetWatcher:
         proc = await asyncio.create_subprocess_exec(
             "git", *args, cwd=self.repo if os.path.isdir(self.repo) else None,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env=git_env(),
         )
         out, err = await proc.communicate()
         if proc.returncode != 0:
@@ -261,16 +286,19 @@ class TargetWatcher:
 
     async def run(self):
         first = True
+        failures = 0
         while True:
             try:
                 await self.refresh(force=first)
                 first = False
+                failures = 0
                 self.error = ""
             except Exception as e:  # network blips must not kill the display
+                failures += 1
                 if str(e) != self.error:
                     log.warning("Repo check failed: %s", e)
                 self.error = str(e)
                 if self.view is None:
                     self.view = View("empty", "Waiting for the overnight-runs repo", note=str(e)[:200])
                     self.on_view(self.view)
-            await asyncio.sleep(self.cfg.poll_seconds)
+            await asyncio.sleep(next_delay(self.cfg.poll_seconds, failures))

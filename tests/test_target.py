@@ -107,9 +107,6 @@ class CastTests(unittest.TestCase):
         self.assertEqual(len(frame_bytes(frame)), 1278 * 718 * 3 // 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class StyleTests(unittest.TestCase):
     def kinds(self, line):
@@ -133,3 +130,28 @@ class StyleTests(unittest.TestCase):
         out = ansi(spans("[14:05:25]   proj/run | Bash: " + "x" * 200), 40)
         plain = __import__("re").sub(r"\x1b\[[0-9;]*m", "", out)
         self.assertEqual(len(plain), 40)
+
+
+class GitConnectionTest(unittest.TestCase):
+    def test_backoff_doubles_and_caps(self):
+        from monpitor.target import MAX_BACKOFF, next_delay
+        self.assertEqual(next_delay(5, 0), 5)
+        self.assertEqual(next_delay(5, 1), 10)
+        self.assertEqual(next_delay(5, 3), 40)
+        self.assertEqual(next_delay(5, 20), MAX_BACKOFF)
+
+    def test_git_reuses_one_ssh_connection(self):
+        from monpitor import target
+        old = os.environ.pop("GIT_SSH_COMMAND", None)
+        try:
+            ssh = target.git_env()["GIT_SSH_COMMAND"]
+            self.assertIn("ControlMaster=auto", ssh)
+            self.assertIn("ControlPersist", ssh)
+            self.assertIn("BatchMode=yes", ssh)
+        finally:
+            if old is not None:
+                os.environ["GIT_SSH_COMMAND"] = old
+
+
+if __name__ == "__main__":
+    unittest.main()
