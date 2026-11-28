@@ -18,7 +18,10 @@ You pick what to show through the overnight-runs skill, which writes one line to
 | `gigbuddy@tbot-20261126-020000` | one specific report folder |
 
 The Pi keeps its own clone of overnight-runs and checks it with `git ls-remote` every
-5 seconds, so a new pick shows within about 5 to 10 seconds.
+5 seconds, so a new pick shows within about 5 to 10 seconds. All those checks share
+one ssh connection to GitHub (ssh `ControlMaster`, socket `~/.ssh/monpitor-*`), since a
+fresh handshake every 5 seconds gets refused by GitHub ("Connection closed by remote
+host"). If a check fails, the next waits twice as long, up to 5 minutes.
 
 - **Live** logs come from `ssh <machine> tail -F ~/overnight-runs/run.log`. Lines from
   Claude Code's `--output-format stream-json` are shown as readable text and tool calls.
