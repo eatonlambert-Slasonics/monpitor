@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 
 log = logging.getLogger("monpitor.target")
@@ -27,11 +28,14 @@ REPORT_PREFIX = {"blackbox": "", "tbot": "tbot-", "whitebox": "whitebox-"}
 # One ssh connection to GitHub, reused by every poll. Without this each poll
 # (every few seconds) is a fresh ssh handshake, and GitHub starts refusing them
 # with "Connection closed by remote host" after a day or so.
+CONTROL_PATH = "~/.ssh/monpitor-github.sock"
 GIT_SSH = (
     "ssh -o BatchMode=yes -o ConnectTimeout=10"
     " -o ControlMaster=auto -o ControlPersist=10m"
-    " -o ControlPath=~/.ssh/monpitor-%C"
-    " -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+    f" -o ControlPath={CONTROL_PATH}"
+    # Notice a dead connection (e.g. Wi-Fi dropped it) within ~20 s, well
+    # inside GIT_TIMEOUT, so the next check starts a fresh one.
+    " -o ServerAliveInterval=10 -o ServerAliveCountMax=2"
 )
 MAX_BACKOFF = 300  # seconds between checks after repeated failures
 GIT_TIMEOUT = 60  # a git call that takes longer is killed and counts as a failure
@@ -265,6 +269,22 @@ async def run_git(args, cwd, timeout=GIT_TIMEOUT, program="git"):
     return out.decode().strip()
 
 
+async def drop_shared_connection():
+    """Close the shared ssh connection so the next check opens a fresh one."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ssh", "-o", f"ControlPath={CONTROL_PATH}", "-O", "exit", "github.com",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(proc.wait(), 5)
+    except Exception:
+        pass
+    try:
+        os.remove(os.path.expanduser(CONTROL_PATH))
+    except OSError:
+        pass
+
+
 class TargetWatcher:
     """Keeps the overnight-runs clone fresh and reports View changes."""
 
@@ -275,12 +295,21 @@ class TargetWatcher:
         self.remote_head = None
         self.view = None
         self.error = ""
+        self.url_synced = False
+        self.offline_since = ""
 
     async def git(self, *args):
         return await run_git(args, self.repo if os.path.isdir(self.repo) else None)
 
+    def have_clone(self):
+        return os.path.isdir(os.path.join(self.repo, ".git"))
+
     async def ensure_clone(self):
-        if os.path.isdir(os.path.join(self.repo, ".git")):
+        if self.have_clone():
+            if not self.url_synced:
+                # So a changed repo_url (e.g. ssh.github.com port 443) takes effect.
+                await self.git("remote", "set-url", "origin", self.cfg.repo_url)
+                self.url_synced = True
             return
         log.info("Cloning %s into %s", self.cfg.repo_url, self.repo)
         await self.git("clone", "--depth", "50", "-b", self.cfg.branch, self.cfg.repo_url, self.repo)
@@ -296,9 +325,12 @@ class TargetWatcher:
             self.remote_head = head
         self.recompute()
 
-    def recompute(self):
+    def recompute(self, offline_since=""):
         text = read_text(os.path.join(self.repo, TARGET_FILE), "auto")
         view = resolve(self.repo, text)
+        if offline_since:
+            view.note = (f"Can't reach GitHub since {offline_since}, showing the last copy. "
+                         + (view.note or "")).strip()
         if self.view is None or view.key() != self.view.key() or view.note != self.view.note:
             self.view = view
             log.info("View: %s (%s)", view.title, view.kind)
@@ -320,8 +352,17 @@ class TargetWatcher:
                 failures += 1
                 if str(e) != self.error:
                     log.warning("Repo check failed: %s", e)
+                if failures == 1:
+                    self.offline_since = time.strftime("%H:%M")
                 self.error = str(e)
-                if self.view is None:
+                await drop_shared_connection()
+                if self.have_clone():
+                    # Keep showing what the last good copy says rather than a blank screen.
+                    try:
+                        self.recompute(offline_since=self.offline_since)
+                    except Exception as e2:
+                        log.warning("Could not read the local copy: %s", e2)
+                elif self.view is None or self.view.kind == "empty":
                     self.view = View("empty", "Waiting for the overnight-runs repo", note=str(e)[:200])
                     self.on_view(self.view)
             await asyncio.sleep(next_delay(self.cfg.poll_seconds, failures))

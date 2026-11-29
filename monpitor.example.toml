@@ -4,6 +4,8 @@
 # The Pi keeps its own clone and checks it every poll_seconds.
 # Needs read access: a deploy key on overnight-runs, or an account key on the Pi.
 repo_url = "git@github.com:eatonlambert-Slasonics/overnight-runs.git"
+# If ssh to github.com on port 22 is blocked or flaky, use GitHub's port 443 instead:
+# repo_url = "ssh://git@ssh.github.com:443/eatonlambert-Slasonics/overnight-runs.git"
 checkout = "~/overnight-runs"
 branch = "main"
 poll_seconds = 5
