@@ -185,5 +185,45 @@ class RunGitTest(unittest.TestCase):
         self.assertIn("no answer", str(cm.exception))
 
 
+class OfflineTest(unittest.TestCase):
+    """GitHub unreachable but a clone exists: keep showing the last copy."""
+
+    def test_shows_last_copy_when_github_fails(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest import mock
+        from monpitor import target
+
+        repo = FakeRepo()
+        self.addCleanup(repo.tmp.cleanup)
+        os.makedirs(os.path.join(repo.root, ".git"))
+        write(repo.root, "monitor/target", "gigbuddy\n")
+        cfg = SimpleNamespace(checkout_path=repo.root, poll_seconds=5, branch="main", repo_url="x")
+        views = []
+        w = target.TargetWatcher(cfg, views.append)
+        w.url_synced = True
+
+        async def fail(*args):
+            raise RuntimeError("git ls-remote: Connection closed by remote host")
+
+        class Stop(Exception):
+            pass
+
+        async def stop(_):
+            raise Stop
+
+        async def go():
+            with mock.patch.object(w, "git", fail), \
+                 mock.patch.object(target, "drop_shared_connection", mock.AsyncMock()), \
+                 mock.patch.object(target.asyncio, "sleep", stop):
+                with self.assertRaises(Stop):
+                    await w.run()
+
+        asyncio.run(go())
+        self.assertEqual((views[-1].kind, views[-1].host), ("live", "tbot"))
+        self.assertIn("Can't reach GitHub since", views[-1].note)
+        self.assertIn("closed by remote host", w.error)
+
+
 if __name__ == "__main__":
     unittest.main()
