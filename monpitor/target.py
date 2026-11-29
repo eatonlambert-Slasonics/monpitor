@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 
 log = logging.getLogger("monpitor.target")
@@ -33,6 +34,7 @@ GIT_SSH = (
     " -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
 )
 MAX_BACKOFF = 300  # seconds between checks after repeated failures
+GIT_TIMEOUT = 60  # a git call that takes longer is killed and counts as a failure
 TS_RE = re.compile(r"(\d{8}-\d{6})$")
 # run.sh writes "- **State:** Running" (or Deploying) while a pass is going, and
 # Finished / Stopped (blocked) / ... when it ends. "- **Now:** ..." says what it is doing.
@@ -237,6 +239,32 @@ def next_delay(poll, failures):
     return min(poll * 2 ** failures, max(poll, MAX_BACKOFF))
 
 
+async def run_git(args, cwd, timeout=GIT_TIMEOUT, program="git"):
+    """Run git and return its stdout.
+
+    stderr goes to a temp file, not a pipe: the shared ssh connection
+    (ControlPersist) is a background process that can inherit git's stderr,
+    and reading a pipe it holds open would wait until it exits, minutes later.
+    The timeout stops any other hang from freezing the display.
+    """
+    with tempfile.TemporaryFile() as errf:
+        proc = await asyncio.create_subprocess_exec(
+            program, *args, cwd=cwd, env=git_env(),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=errf,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(f"git {' '.join(args)}: no answer after {timeout:g}s")
+        errf.seek(0)
+        err = errf.read().decode(errors="replace").strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {err}")
+    return out.decode().strip()
+
+
 class TargetWatcher:
     """Keeps the overnight-runs clone fresh and reports View changes."""
 
@@ -249,15 +277,7 @@ class TargetWatcher:
         self.error = ""
 
     async def git(self, *args):
-        proc = await asyncio.create_subprocess_exec(
-            "git", *args, cwd=self.repo if os.path.isdir(self.repo) else None,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env=git_env(),
-        )
-        out, err = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)}: {err.decode(errors='replace').strip()}")
-        return out.decode().strip()
+        return await run_git(args, self.repo if os.path.isdir(self.repo) else None)
 
     async def ensure_clone(self):
         if os.path.isdir(os.path.join(self.repo, ".git")):
@@ -287,6 +307,9 @@ class TargetWatcher:
     async def run(self):
         first = True
         failures = 0
+        if self.view is None:
+            # Something on screen while the first check runs (a clone can take a while).
+            self.on_view(View("empty", "Checking the overnight-runs repo..."))
         while True:
             try:
                 await self.refresh(force=first)

@@ -153,5 +153,37 @@ class GitConnectionTest(unittest.TestCase):
                 os.environ["GIT_SSH_COMMAND"] = old
 
 
+class RunGitTest(unittest.TestCase):
+    """run_git with sh standing in for git."""
+
+    def run_sh(self, script, timeout=10):
+        import asyncio
+        import time
+        from monpitor.target import run_git
+        t = time.monotonic()
+        out = asyncio.run(run_git(["-c", script], None, timeout=timeout, program="sh"))
+        return out, time.monotonic() - t
+
+    def test_background_child_holding_stderr_does_not_block(self):
+        # Like a ControlPersist ssh master left running with git's stderr.
+        out, took = self.run_sh("sleep 5 </dev/null >/dev/null & echo abc123")
+        self.assertEqual(out, "abc123")
+        self.assertLess(took, 3)
+
+    def test_error_text_is_kept(self):
+        import asyncio
+        from monpitor.target import run_git
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(run_git(["-c", "echo closed by remote host >&2; exit 128"], None, program="sh"))
+        self.assertIn("closed by remote host", str(cm.exception))
+
+    def test_hang_times_out(self):
+        import asyncio
+        from monpitor.target import run_git
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(run_git(["-c", "sleep 30"], None, timeout=0.5, program="sh"))
+        self.assertIn("no answer", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
