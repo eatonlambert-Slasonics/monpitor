@@ -37,7 +37,8 @@ GIT_SSH = (
     # inside GIT_TIMEOUT, so the next check starts a fresh one.
     " -o ServerAliveInterval=10 -o ServerAliveCountMax=2"
 )
-MAX_BACKOFF = 300  # seconds between checks after repeated failures
+MAX_BACKOFF = 30  # seconds between checks after repeated failures
+DROP_CONNECTION_AFTER = 3  # failures in a row before the shared ssh connection is closed
 GIT_TIMEOUT = 60  # a git call that takes longer is killed and counts as a failure
 TS_RE = re.compile(r"(\d{8}-\d{6})$")
 # run.sh writes "- **State:** Running" (or Deploying) while a pass is going, and
@@ -237,10 +238,12 @@ def git_env():
 
 def next_delay(poll, failures):
     """Seconds to wait before the next check: the poll interval, doubling after
-    each failure in a row up to MAX_BACKOFF, so a refusal is not hammered."""
-    if failures <= 0:
+    each failure in a row up to MAX_BACKOFF, so a refusal is not hammered.
+    The first failure retries at the normal interval (one blip should not cost
+    a longer wait)."""
+    if failures <= 1:
         return poll
-    return min(poll * 2 ** failures, max(poll, MAX_BACKOFF))
+    return min(poll * 2 ** (failures - 1), max(poll, MAX_BACKOFF))
 
 
 async def run_git(args, cwd, timeout=GIT_TIMEOUT, program="git"):
@@ -312,7 +315,7 @@ class TargetWatcher:
                 self.url_synced = True
             return
         log.info("Cloning %s into %s", self.cfg.repo_url, self.repo)
-        await self.git("clone", "--depth", "50", "-b", self.cfg.branch, self.cfg.repo_url, self.repo)
+        await self.git("clone", "--depth", "1", "-b", self.cfg.branch, self.cfg.repo_url, self.repo)
 
     async def refresh(self, force=False):
         """Pull if the remote moved, then recompute the view."""
@@ -320,7 +323,7 @@ class TargetWatcher:
         out = await self.git("ls-remote", "origin", f"refs/heads/{self.cfg.branch}")
         head = out.split()[0] if out else None
         if force or head != self.remote_head:
-            await self.git("fetch", "--depth", "50", "origin", self.cfg.branch)
+            await self.git("fetch", "--depth", "1", "origin", self.cfg.branch)
             await self.git("reset", "--hard", f"origin/{self.cfg.branch}")
             self.remote_head = head
         self.recompute()
@@ -355,7 +358,8 @@ class TargetWatcher:
                 if failures == 1:
                     self.offline_since = time.strftime("%H:%M")
                 self.error = str(e)
-                await drop_shared_connection()
+                if failures >= DROP_CONNECTION_AFTER:
+                    await drop_shared_connection()
                 if self.have_clone():
                     # Keep showing what the last good copy says rather than a blank screen.
                     try:
