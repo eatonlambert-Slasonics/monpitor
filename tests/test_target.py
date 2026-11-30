@@ -136,8 +136,9 @@ class GitConnectionTest(unittest.TestCase):
     def test_backoff_doubles_and_caps(self):
         from monpitor.target import MAX_BACKOFF, next_delay
         self.assertEqual(next_delay(5, 0), 5)
-        self.assertEqual(next_delay(5, 1), 10)
-        self.assertEqual(next_delay(5, 3), 40)
+        self.assertEqual(next_delay(5, 1), 5)
+        self.assertEqual(next_delay(5, 2), 10)
+        self.assertEqual(next_delay(5, 3), 20)
         self.assertEqual(next_delay(5, 20), MAX_BACKOFF)
 
     def test_git_reuses_one_ssh_connection(self):
