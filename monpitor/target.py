@@ -291,9 +291,10 @@ async def drop_shared_connection():
 class TargetWatcher:
     """Keeps the overnight-runs clone fresh and reports View changes."""
 
-    def __init__(self, cfg, on_view):
+    def __init__(self, cfg, on_view, on_queue=None):
         self.cfg = cfg
         self.on_view = on_view
+        self.on_queue = on_queue
         self.repo = cfg.checkout_path
         self.remote_head = None
         self.view = None
@@ -329,6 +330,7 @@ class TargetWatcher:
         self.recompute()
 
     def recompute(self, offline_since=""):
+        self.recompute_queue()
         text = read_text(os.path.join(self.repo, TARGET_FILE), "auto")
         view = resolve(self.repo, text)
         if offline_since:
@@ -338,6 +340,16 @@ class TargetWatcher:
             self.view = view
             log.info("View: %s (%s)", view.title, view.kind)
             self.on_view(view)
+
+    def recompute_queue(self):
+        """Re-read the queue panel data on the same poll; it must never break the view."""
+        if not self.on_queue or not self.cfg.queue_panel_width:
+            return
+        try:
+            from monpitor.queuepanel import load_queue
+            self.on_queue(load_queue(self.repo))
+        except Exception as e:
+            log.warning("Queue panel: %s", e)
 
     async def run(self):
         first = True

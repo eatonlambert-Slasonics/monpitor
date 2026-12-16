@@ -32,6 +32,10 @@ tty = "/dev/tty1"
 # "default" leaves the font alone. Takes effect on: sudo systemctl restart monpitor
 font = "Uni2-TerminusBold32x16"
 buffer_lines = 2000
+# Width in columns of the queue panel on the left of the HDMI console (running run
+# highlighted, finished ones dimmed). 0 turns it off, here and on the web page.
+# Needs the screen to be at least this + 40 columns wide, else the console hides it.
+queue_panel_width = 30
 
 [cast]
 enabled = true

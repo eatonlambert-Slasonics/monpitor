@@ -22,11 +22,13 @@ from aiohttp import web
 from monpitor import config as config_mod
 from monpitor.console import ConsoleRenderer
 from monpitor.logsource import LineBuffer, LiveTail, load_report
+from monpitor.queuepanel import panel_lines
 from monpitor.style import stamped
 from monpitor.target import TargetWatcher
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 log = logging.getLogger("monpitor")
+WEB_PANEL_ROWS = 80  # the web sidebar scrolls, so it can show far more than the console
 
 
 def setup_logging(verbose, log_file):
@@ -51,8 +53,9 @@ class Monitor:
     def __init__(self, cfg):
         self.cfg = cfg
         self.buffer = LineBuffer(cfg.buffer_lines)
-        self.console = ConsoleRenderer(cfg.tty, self.buffer) if cfg.console else None
-        self.watcher = TargetWatcher(cfg, self.set_view)
+        self.console = ConsoleRenderer(cfg.tty, self.buffer, cfg.queue_panel_width) if cfg.console else None
+        self.watcher = TargetWatcher(cfg, self.set_view, self.set_queue)
+        self.queue = []
         self.tail = None
         self.view = None
         self.state = ""
@@ -91,6 +94,14 @@ class Monitor:
             self.console.set_view(view.title, view.note, live=view.kind == "live")
         self.broadcast()
 
+    def set_queue(self, items):
+        if items == self.queue:
+            return  # same poll, nothing moved: no redraw or web broadcast
+        self.queue = items
+        if self.console:
+            self.console.set_queue(items)
+        self.broadcast()
+
     def set_state(self, state):
         self.state = state
         if self.console:
@@ -113,6 +124,8 @@ class Monitor:
             "note": v.note if v else "",
             "state": self.state,
             "casting": self.casting,
+            "queue": [{"text": l.text, "kind": l.kind} for l in panel_lines(self.queue, WEB_PANEL_ROWS)]
+                     if self.cfg.queue_panel_width else [],
             "repo_error": self.watcher.error,
             # When the log last got a line (Pi clock) and the Pi's time now, so the
             # page can show "3m ago" even if the viewer's clock is off.

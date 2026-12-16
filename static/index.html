@@ -35,7 +35,19 @@
   #fresh { font-size:13px; padding:2px 8px; border-radius:10px; background:rgba(255,255,255,.15); color:#fff; }
   #fresh.quiet { background:var(--warn); color:#000; font-weight:600; }
   #fresh:empty { display:none; }
-  main { flex:1; display:flex; flex-direction:column; position:relative; min-height:0; }
+  #wrap { flex:1; display:flex; min-height:0; }
+  /* Queue panel: running highlighted, finished dimmed (same states as the HDMI console). */
+  #queue { flex:0 0 auto; width:min(30ch, 35vw); overflow:auto; padding:8px 8px; font-size:.7em; line-height:1.45;
+           border-right:1px solid rgba(255,255,255,.2); }
+  #queue:empty { display:none; }
+  #queue div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #queue .q-host { color:#4fc3d9; font-weight:700; margin-top:.6em; }
+  #queue .q-host:first-child { margin-top:0; }
+  #queue .q-pending { color:var(--fg); }
+  #queue .q-running { background:var(--fg); color:var(--bg); font-weight:700; }
+  #queue .q-done { color:var(--dim); opacity:.6; }
+  main { flex:1; display:flex; flex-direction:column; position:relative; min-height:0; min-width:0; }
+  @media (max-width: 700px) { #queue { display:none; } }
   #latest { position:absolute; right:20px; bottom:16px; display:none; background:var(--bar); color:#fff;
             border:1px solid rgba(255,255,255,.3); border-radius:16px; padding:6px 14px; font:inherit; font-size:14px; cursor:pointer; }
   #latest.show { display:block; }
@@ -50,7 +62,10 @@
   <a id="castlink" href="/cast">Cast a screen</a>
 </header>
 <div id="note"></div>
+<div id="wrap">
+<aside id="queue" aria-label="Overnight queue"></aside>
 <main><div id="log"></div><button id="latest">▼ Jump to latest</button></main>
+</div>
 <script>
   // Screen capture needs HTTPS, which MonPitor serves on port 8443.
   if (location.protocol === 'http:') document.getElementById('castlink').href = 'https://' + location.hostname + ':8443/cast';
@@ -130,7 +145,27 @@
     while (logEl.childNodes.length > MAX) logEl.removeChild(logEl.firstChild);
   }
 
+  // Queue panel: same lines the console draws, one CSS class per state.
+  const queueEl = document.getElementById('queue');
+  let queueKey = '';
+  function showQueue(q) {
+    const key = JSON.stringify(q || []);
+    if (key === queueKey) return;
+    queueKey = key;
+    queueEl.textContent = '';
+    for (const l of q || []) {
+      const row = document.createElement('div');
+      row.className = 'q-' + l.kind;
+      row.textContent = l.text;
+      row.title = l.text;
+      queueEl.appendChild(row);
+    }
+    const run = queueEl.querySelector('.q-running');
+    if (run) run.scrollIntoView({block: 'nearest'});
+  }
+
   function showView(v) {
+    showQueue(v.queue);
     document.getElementById('title').textContent = v.title;
     const kind = document.getElementById('kind');
     kind.textContent = v.casting ? 'casting' : v.kind;

@@ -51,6 +51,13 @@ HDMI console uses a large Terminus font, set by `font` under `[display]` in
 
 The same view is at `http://monpitor.local:8080/` in any browser.
 
+**Queue panel.** The left side of the screen (and the web page) lists the overnight queue
+from the same clone: pending runs plain, the running one highlighted, finished ones dimmed,
+grouped by machine. Older finished runs are trimmed to fit, with the count in the machine's
+heading. Set its width with `queue_panel_width` under `[display]` (default 30, `0` = off).
+It reads `queue.txt`, `prompts/<project>/*.md`, each machine's completed file and the
+`Now:` line of its STATUS file, so it needs no extra network calls.
+
 ## Screen casting
 
 Open `https://monpitor.local:8443/cast` on a laptop, accept the self-signed certificate

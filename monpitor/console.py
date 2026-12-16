@@ -10,6 +10,7 @@ import termios
 import time
 import unicodedata
 
+from monpitor.queuepanel import DONE, PENDING, RUNNING, pad, panel_lines
 from monpitor.style import QUIET_SECONDS, age_text, ansi, stamped
 
 log = logging.getLogger("monpitor.console")
@@ -22,6 +23,11 @@ INVERSE = "\x1b[7m"
 DIM = "\x1b[2m"
 RESET = "\x1b[0m"
 YELLOW = "\x1b[1;33m"
+HIGHLIGHT = "\x1b[1;7m"   # running item: bold + reverse video
+HOST = "\x1b[1;36m"
+PANEL_STYLE = {"host": HOST, RUNNING: HIGHLIGHT, DONE: DIM, PENDING: ""}
+MIN_LOG_COLS = 40  # the panel hides itself rather than squeeze the log below this
+SEPARATOR = " \u2502 "
 
 
 def fit(text, width):
@@ -39,7 +45,7 @@ def fit(text, width):
 class ConsoleRenderer:
     """Redraws the console at most a few times a second."""
 
-    def __init__(self, tty, buffer):
+    def __init__(self, tty, buffer, panel_width=0):
         self.tty_path = tty
         self.buffer = buffer
         self.header = ""
@@ -48,6 +54,8 @@ class ConsoleRenderer:
         self.live = False
         self.paused = False
         self.full_clear = True
+        self.panel_width = panel_width
+        self.queue = []
         self.dirty = asyncio.Event()
         self.fd = None
 
@@ -75,6 +83,10 @@ class ConsoleRenderer:
         self.state = state
         self.touch()
 
+    def set_queue(self, items):
+        self.queue = items
+        self.touch()
+
     def touch(self):
         self.dirty.set()
 
@@ -96,6 +108,22 @@ class ConsoleRenderer:
         text = f"last line {time.strftime('%H:%M:%S', time.localtime(when))}, {age_text(age)} ago"
         return text, age >= QUIET_SECONDS
 
+    def side_by_side(self, body, room, pw, cols):
+        """Body rows with the queue panel in a fixed-width column on the left."""
+        panel = panel_lines(self.queue, room, pw - 1)
+        right = cols - pw - len(SEPARATOR)
+        out = []
+        for n in range(max(len(body), len(panel))):
+            if n < len(panel):
+                p = panel[n]
+                cell = " " + pad(p.text, pw - 1)
+                cell = PANEL_STYLE.get(p.kind, "") + cell + RESET if PANEL_STYLE.get(p.kind) else cell
+            else:
+                cell = " " * pw
+            text = ansi(stamped(body[n]), right) if n < len(body) else ""
+            out.append(cell + DIM + SEPARATOR + RESET + text)
+        return out
+
     def draw(self):
         cols, rows = self.size()
         # One column spare: erasing to end of line on a full-width line would eat its last letter.
@@ -115,7 +143,11 @@ class ConsoleRenderer:
         room = rows - len(lines)
         # Always the newest lines: the bottom of the buffer fills the bottom of the screen.
         body = list(self.buffer.lines)[-room:] if room > 0 else []
-        lines += [ansi(stamped(l), cols) for l in body]
+        pw = self.panel_width
+        if pw and room > 0 and cols - pw - len(SEPARATOR) >= MIN_LOG_COLS:
+            lines += self.side_by_side(body, room, pw, cols)
+        else:
+            lines += [ansi(stamped(l), cols) for l in body]
         # Overwrite in place instead of clearing first, so the screen doesn't flicker.
         start = HOME + ("\x1b[2J" if self.full_clear else "")
         self.full_clear = False
