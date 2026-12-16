@@ -102,6 +102,7 @@ class PanelTests(unittest.TestCase):
         lines = qp.panel_lines(items, 20)
         self.assertEqual([l.kind for l in lines], ["done", "done", "running", "pending"])
         self.assertEqual(len([l for l in lines if l.text.startswith("x")]), 2)
+        self.assertNotIn("header", [l.kind for l in lines])  # no project, no header
 
     def test_history_limit_keeps_the_newest_ten(self):
         lines = qp.panel_lines(self.done(25), 40)
@@ -138,10 +139,43 @@ class PanelTests(unittest.TestCase):
         for l in qp.panel_lines(items, 10, 20):
             self.assertLessEqual(sum(qp.char_width(c) for c in l.text), 20)
 
-    def test_long_project_is_shortened_not_the_run_name(self):
-        lines = qp.panel_lines([qp.Item("dont-forget-blackbox/07-venue-lookup", "blackbox")], 5, 28)
-        self.assertTrue(lines[0].text.endswith("/07-venue-lookup"))
-        self.assertLessEqual(len(lines[0].text), 28)
+    def test_header_on_project_change_and_again_when_project_returns(self):
+        def d(n, name, t):
+            return qp.Item(name, "blackbox", qp.DONE, f"20261201-0{t}0000")
+        items = [d(0, "a/01-x", 1), d(0, "a/02-y", 2), d(0, "b/01-z", 3), d(0, "a/03-w", 4),
+                 qp.Item("a/04-run", "blackbox", qp.RUNNING), qp.Item("b/02-p", "blackbox")]
+        lines = qp.panel_lines(items, 30)
+        self.assertEqual([(l.kind, l.text) for l in lines], [
+            ("header", "a"), ("done", "  x 01-x"), ("done", "  x 02-y"),
+            ("header", "b"), ("done", "  x 01-z"),
+            ("header", "a"), ("done", "  x 03-w"), ("running", "  > 04-run"),
+            ("header", "b"), ("pending", "  - 02-p")])
+
+    def test_headers_do_not_count_toward_history(self):
+        items = [qp.Item(f"p{i % 3}/{i:02d}-n", "blackbox", qp.DONE, f"20261201-{i:06d}") for i in range(30)]
+        lines = qp.panel_lines(items, 100)
+        self.assertEqual(len([l for l in lines if l.kind == "done"]), 10)
+        self.assertEqual(len([l for l in lines if l.kind == "header"]), 10)  # alternating projects
+        self.assertEqual(len(qp.panel_lines(items, 100, history=0)), 0)
+
+    def test_no_project_prefix_or_tilde_and_cut_at_width_only(self):
+        lines = qp.panel_lines([qp.Item("dont-forget-blackbox/07-venue-lookup-and-more", "blackbox")], 5, 24)
+        self.assertEqual(lines[0].text, "dont-forget-blackbox")
+        self.assertEqual(lines[1].text, "  - 07-venue-lookup-and-")
+        self.assertNotIn("~", "".join(l.text for l in lines))
+        full = qp.panel_lines([qp.Item("a/92-inventory-vbox-staging-prod", "blackbox")], 5, 40)
+        self.assertEqual(full[1].text, "  - 92-inventory-vbox-staging-prod")
+
+    def test_other_host_prefix_on_prompt_name(self):
+        lines = qp.panel_lines([qp.Item("a/01-x", "blackbox"), qp.Item("b/02-y", "tbot")], 10)
+        self.assertEqual([l.text for l in lines], ["a", "  - 01-x", "b", "  - tbot:02-y"])
+
+    def test_window_repeats_header_when_cut_inside_group(self):
+        items = [qp.Item(f"p/{i:02d}-n", "blackbox") for i in range(10)] + [qp.Item("p/99-r", "blackbox", qp.RUNNING)]
+        lines = qp.panel_lines(items, 5)
+        self.assertEqual(lines[0].kind, "header")
+        self.assertTrue(any(l.kind == "running" for l in lines))
+        self.assertEqual(len(lines), 5)
 
 
 class FinishTimeTests(Fixture):
@@ -162,7 +196,7 @@ class FinishTimeTests(Fixture):
         items = self.by_name()
         self.assertEqual(items["00-first"].finished, "")
         lines = qp.panel_lines([items["bd/05-x"], items["00-first"]], 10)
-        self.assertEqual([l.text for l in lines], ["x 00-first", "x bd/05-x"])
+        self.assertEqual([l.text for l in lines], ["x 00-first", "bd", "  x 05-x"])
 
 
 class ConsoleTests(unittest.TestCase):
@@ -182,7 +216,7 @@ class ConsoleTests(unittest.TestCase):
         r = ConsoleRenderer("/dev/null", buf, panel_width)
         r.size = lambda: (cols, 12)
         r.fd = os.open(os.devnull, os.O_WRONLY)
-        r.set_queue([qp.Item("a/01-done", "blackbox", qp.DONE), qp.Item("a/02-now", "blackbox", qp.RUNNING)])
+        r.set_queue([qp.Item("proj/01-done", "blackbox", qp.DONE), qp.Item("proj/02-now", "blackbox", qp.RUNNING)])
         captured = []
         real = os.write
         os.write = lambda fd, data: captured.append(data.decode()) or len(data)
@@ -196,7 +230,8 @@ class ConsoleTests(unittest.TestCase):
     def test_panel_drawn_and_nothing_overflows(self):
         import re
         out = self.render(160, 30)
-        self.assertIn("a/02-now", out)
+        self.assertIn("  > 02-now", out)
+        self.assertIn(console.PANEL_HEADER + " proj", out)
         self.assertIn(console.HIGHLIGHT, out)
         for line in out.split("\n"):
             plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line)
@@ -207,15 +242,16 @@ class ConsoleTests(unittest.TestCase):
         # never the normal light-on-dark of the log area; running and done differ from pending.
         for style in console.PANEL_STYLE.values():
             self.assertIn(";47m", style)
-        self.assertEqual(len(set(console.PANEL_STYLE.values())), 3)
+        self.assertEqual(len(set(console.PANEL_STYLE.values())), 4)
+        self.assertIn("4;", console.PANEL_STYLE[qp.HEADER])
         self.assertIn("1;", console.PANEL_STYLE[qp.RUNNING])
         out = self.render(160, 30)
         self.assertGreaterEqual(out.count(console.PANEL_BASE), 8)  # blank rows are light too
         self.assertNotIn("\x1b[1;7m", out)
 
     def test_panel_off_or_too_narrow(self):
-        self.assertNotIn("a/02-now", self.render(160, 0))
-        self.assertNotIn("a/02-now", self.render(60, 30))
+        self.assertNotIn("02-now", self.render(160, 0))
+        self.assertNotIn("02-now", self.render(60, 30))
 
 
 if __name__ == "__main__":

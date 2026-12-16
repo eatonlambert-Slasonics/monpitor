@@ -34,6 +34,8 @@ log = logging.getLogger("monpitor.queue")
 
 DEFAULT_HOST = "blackbox"
 PENDING, RUNNING, DONE = "pending", "running", "done"
+HEADER = "header"
+INDENT = "  "  # prompt rows under a project header
 _warned = set()
 
 
@@ -55,10 +57,11 @@ class Item:
 
 @dataclass
 class PanelLine:
-    """One display line. kind: pending, running, done."""
+    """One display line. kind: header, pending, running, done."""
 
     text: str
     kind: str
+    project: str = ""  # project folder of the line (headers and rows alike)
 
 
 def completed_file(host):
@@ -211,18 +214,6 @@ def fit(text, width):
     return "".join(out)
 
 
-def shorten(text, width):
-    """Fit "mark project/NN-name" in ``width``: shorten the project part first so
-    the run's own name stays readable, then cut whatever still overflows."""
-    mark, _, label = text.partition(" ")
-    project, slash, stem = label.partition("/")
-    room = width - len(mark) - 1 - len(slash) - len(stem)
-    if slash and 3 <= room < len(project):
-        project = project[:room - 1] + "~"
-        text = f"{mark} {project}/{stem}"
-    return fit(text, width)
-
-
 def pad(text, width):
     return text + " " * max(0, width - sum(char_width(c) for c in text))
 
@@ -236,9 +227,14 @@ def panel_lines(items, rows, width=None, history=10):
     Order: the last ``history`` done runs (all hosts) by finish time, oldest
     first; runs with no known time come before the timed ones. Then running
     items, then pending ones in queue order. Older done runs are dropped without
-    a count so no row is spent on it. When several hosts are queued, runs on a
-    host other than blackbox get a ``host:`` prefix. Long labels are cut to
-    ``width``. If there are still too many lines, the window keeps the running item.
+    a count. Each run shows only its prompt name (``x 92-name``), indented under a
+    header row with the project folder name; a header is inserted whenever the
+    project differs from the row above (so a project returning later gets a new
+    header). Headers do not count toward ``history``. Runs without a project
+    (queue.txt) have no header and no indent. When several hosts are queued, runs
+    on a host other than blackbox get a ``host:`` prefix. Lines are cut to
+    ``width`` only. If there are too many lines, the window keeps the running
+    item and repeats the project header if the window starts inside a group.
     """
     done = [i for i in items if i.state == DONE]
     # sorted() is stable: ties and untimed runs keep queue order ("" sorts first).
@@ -246,13 +242,25 @@ def panel_lines(items, rows, width=None, history=10):
     done = done[max(0, len(done) - history):] if history > 0 else []
     many = len({i.host for i in items}) > 1
     ordered = done + [i for i in items if i.state == RUNNING] + [i for i in items if i.state == PENDING]
-    lines = []
+    lines, last = [], ""
     for i in ordered:
-        label = f"{i.host}:{i.name}" if many and i.host != DEFAULT_HOST else i.name
-        text = MARK[i.state] + label
-        lines.append(PanelLine(shorten(text, width) if width else text, i.state))
+        project, slash, stem = i.name.partition("/")
+        if not slash:
+            project, stem = "", i.name
+        if project and project != last:
+            lines.append(PanelLine(project, HEADER, project))
+        last = project
+        label = f"{i.host}:{stem}" if many and i.host != DEFAULT_HOST else stem
+        text = (INDENT if project else "") + MARK[i.state] + label
+        lines.append(PanelLine(text, i.state, project))
     if len(lines) > rows:  # more lines than rows: keep the running item in view
         at = next((n for n, l in enumerate(lines) if l.kind == RUNNING), len(lines) - 1)
         start = min(max(0, at - rows // 3), len(lines) - rows)
         lines = lines[start:start + rows]
+        first = lines[0]
+        if rows >= 3 and first.project and first.kind != HEADER:
+            lines = [PanelLine(first.project, HEADER, first.project)] + lines[:rows - 1]
+    if width:
+        for l in lines:
+            l.text = fit(l.text, width)
     return lines
