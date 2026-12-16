@@ -11,6 +11,10 @@ Formats follow overnight-runs' runs.py:
   ``<project>/<file without .md>``.
 * Done: the name is listed in the host's completed file (``completed.txt`` for
   blackbox, ``completed-<host>.txt`` otherwise).
+* Finished time: the newest ``reports/[<host>-]YYYYMMDD-HHMMSS/`` folder holding
+  ``<project>__<stem>.md`` (or ``<name>.md`` for queue.txt runs). The folder name is
+  the start of that overnight pass, so it is the best time the clone holds; no
+  network is used. Runs with no such report have no time and sort first.
 * Running: the first word of ``- **Now:**`` in the host's STATUS file, while its
   ``- **State:**`` is running or deploying.
 
@@ -20,6 +24,7 @@ a warning once per problem, so the display never crashes on this panel.
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 
 from monpitor.style import char_width
@@ -45,11 +50,12 @@ class Item:
     name: str
     host: str
     state: str = PENDING
+    finished: str = ""  # "YYYYMMDD-HHMMSS" of the report folder, "" if unknown
 
 
 @dataclass
 class PanelLine:
-    """One display line. kind: host, pending, running, done."""
+    """One display line. kind: pending, running, done."""
 
     text: str
     kind: str
@@ -142,6 +148,35 @@ def running_name(repo, host):
     return words[0] if words else ""
 
 
+REPORT_DIR_RE = re.compile(r"^(?:([a-z0-9]+)-)?(\d{8}-\d{6})$")
+
+
+def finish_times(repo):
+    """{(host, run name): newest report folder stamp}, from reports/ folder names."""
+    out = {}
+    root = os.path.join(repo, "reports")
+    try:
+        folders = os.listdir(root)
+    except OSError as e:
+        warn_once(f"Cannot list reports/: {e}")
+        return out
+    for folder in folders:
+        m = REPORT_DIR_RE.match(folder)
+        if not m:
+            continue
+        host, stamp = (m.group(1) or DEFAULT_HOST), m.group(2)
+        try:
+            files = os.listdir(os.path.join(root, folder))
+        except OSError:
+            continue
+        for f in files:
+            if f.endswith(".md"):
+                key = (host, f[:-3])
+                if stamp > out.get(key, ""):
+                    out[key] = stamp
+    return out
+
+
 def load_queue(repo):
     """All queue items with their states. Never raises."""
     try:
@@ -154,9 +189,11 @@ def load_queue(repo):
         if host not in done:
             done[host] = set(read_names(os.path.join(repo, completed_file(host))))
             running[host] = running_name(repo, host)
+    times = finish_times(repo)
     for i in items:
         if i.name in done[i.host]:
             i.state = DONE
+            i.finished = times.get((i.host, i.name.replace("/", "__")), "") or times.get((i.host, i.name), "")
         elif i.name == running[i.host]:
             i.state = RUNNING
     return items
@@ -193,45 +230,29 @@ def pad(text, width):
 MARK = {RUNNING: "> ", PENDING: "- ", DONE: "x "}
 
 
-def panel_lines(items, rows, width=None):
-    """Group by host and lay out at most ``rows`` lines.
+def panel_lines(items, rows, width=None, history=10):
+    """Lay out at most ``rows`` lines, oldest at the top, newest at the bottom.
 
-    Pending and running items always get a line; done items fill what is left,
-    keeping those nearest the front of the queue's tail (the oldest done are
-    trimmed first) and the count of hidden ones goes in the host header.
-    Long labels are cut to ``width`` when given.
+    Order: the last ``history`` done runs (all hosts) by finish time, oldest
+    first; runs with no known time come before the timed ones. Then running
+    items, then pending ones in queue order. Older done runs are dropped without
+    a count so no row is spent on it. When several hosts are queued, runs on a
+    host other than blackbox get a ``host:`` prefix. Long labels are cut to
+    ``width``. If there are still too many lines, the window keeps the running item.
     """
-    groups = {}
-    for i in items:
-        groups.setdefault(i.host, []).append(i)
-    hosts = sorted(groups, key=lambda h: (h not in STATUS_FILES, list(STATUS_FILES).index(h) if h in STATUS_FILES else 0, h))
-    need = sum(1 + sum(i.state != DONE for i in groups[h]) for h in hosts)
-    spare = max(0, rows - need)
-    # Groups with live work get the spare lines first.
-    order = sorted(hosts, key=lambda h: all(i.state == DONE for i in groups[h]))
-    keep = {}
-    for h in order:
-        n_done = sum(i.state == DONE for i in groups[h])
-        keep[h] = min(n_done, spare)
-        spare -= keep[h]
+    done = [i for i in items if i.state == DONE]
+    # sorted() is stable: ties and untimed runs keep queue order ("" sorts first).
+    done = sorted(done, key=lambda i: i.finished)
+    done = done[max(0, len(done) - history):] if history > 0 else []
+    many = len({i.host for i in items}) > 1
+    ordered = done + [i for i in items if i.state == RUNNING] + [i for i in items if i.state == PENDING]
     lines = []
-    for h in hosts:
-        its = groups[h]
-        n_done = sum(i.state == DONE for i in its)
-        hidden = n_done - keep[h]
-        head = f"{h} (+{hidden} done)" if hidden else h
-        lines.append(PanelLine(head, "host"))
-        skip = hidden  # oldest done items are the first ones in the list
-        for i in its:
-            if i.state == DONE:
-                if skip:
-                    skip -= 1
-                    continue
-            lines.append(PanelLine(MARK[i.state] + i.name, i.state))
-    if width:
-        lines = [PanelLine(shorten(l.text, width) if l.kind != "host" else fit(l.text, width), l.kind) for l in lines]
-    if len(lines) > rows:  # more live work than rows: keep the running item in view
-        at = next((n for n, l in enumerate(lines) if l.kind == RUNNING), 0)
-        start = min(max(0, at - rows // 2), len(lines) - rows)
+    for i in ordered:
+        label = f"{i.host}:{i.name}" if many and i.host != DEFAULT_HOST else i.name
+        text = MARK[i.state] + label
+        lines.append(PanelLine(shorten(text, width) if width else text, i.state))
+    if len(lines) > rows:  # more lines than rows: keep the running item in view
+        at = next((n for n, l in enumerate(lines) if l.kind == RUNNING), len(lines) - 1)
+        start = min(max(0, at - rows // 3), len(lines) - rows)
         lines = lines[start:start + rows]
     return lines

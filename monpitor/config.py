@@ -36,6 +36,7 @@ class Config:
     cast_max_width: int = 1280
     buffer_lines: int = 2000
     queue_panel_width: int = 30  # columns of the left queue panel; 0 = off
+    queue_panel_history: int = 10  # how many finished runs the panel shows
 
     @property
     def checkout_path(self):
@@ -71,6 +72,7 @@ def load(path):
         tty=disp.get("tty", Config.tty),
         buffer_lines=int(disp.get("buffer_lines", Config.buffer_lines)),
         queue_panel_width=max(0, int(disp.get("queue_panel_width", Config.queue_panel_width))),
+        queue_panel_history=max(0, int(disp.get("queue_panel_history", Config.queue_panel_history))),
         cast_enabled=bool(cast.get("enabled", True)),
         cast_player=cast.get("player", Config.cast_player),
         cast_max_width=int(cast.get("max_width", Config.cast_max_width)),

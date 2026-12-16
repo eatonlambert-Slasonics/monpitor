@@ -23,9 +23,12 @@ INVERSE = "\x1b[7m"
 DIM = "\x1b[2m"
 RESET = "\x1b[0m"
 YELLOW = "\x1b[1;33m"
-HIGHLIGHT = "\x1b[1;7m"   # running item: bold + reverse video
-HOST = "\x1b[1;36m"
-PANEL_STYLE = {"host": HOST, RUNNING: HIGHLIGHT, DONE: DIM, PENDING: ""}
+# The panel is the log area in reverse: black text on the light grey background
+# (colour 47 is the console's light grey, the same colour the log text normally is).
+PANEL_BASE = "\x1b[0;30;47m"    # pending
+HIGHLIGHT = "\x1b[1;34;47m"     # running: bold bright blue on light grey, plus the > marker
+PANEL_DONE = "\x1b[1;30;47m"    # done: dark grey on light grey
+PANEL_STYLE = {RUNNING: HIGHLIGHT, DONE: PANEL_DONE, PENDING: PANEL_BASE}
 MIN_LOG_COLS = 40  # the panel hides itself rather than squeeze the log below this
 SEPARATOR = " \u2502 "
 
@@ -45,7 +48,7 @@ def fit(text, width):
 class ConsoleRenderer:
     """Redraws the console at most a few times a second."""
 
-    def __init__(self, tty, buffer, panel_width=0):
+    def __init__(self, tty, buffer, panel_width=0, panel_history=10):
         self.tty_path = tty
         self.buffer = buffer
         self.header = ""
@@ -55,6 +58,7 @@ class ConsoleRenderer:
         self.paused = False
         self.full_clear = True
         self.panel_width = panel_width
+        self.panel_history = panel_history
         self.queue = []
         self.dirty = asyncio.Event()
         self.fd = None
@@ -110,16 +114,12 @@ class ConsoleRenderer:
 
     def side_by_side(self, body, room, pw, cols):
         """Body rows with the queue panel in a fixed-width column on the left."""
-        panel = panel_lines(self.queue, room, pw - 1)
+        panel = panel_lines(self.queue, room, pw - 1, self.panel_history)
         right = cols - pw - len(SEPARATOR)
         out = []
-        for n in range(max(len(body), len(panel))):
-            if n < len(panel):
-                p = panel[n]
-                cell = " " + pad(p.text, pw - 1)
-                cell = PANEL_STYLE.get(p.kind, "") + cell + RESET if PANEL_STYLE.get(p.kind) else cell
-            else:
-                cell = " " * pw
+        for n in range(room):  # the light panel runs the full height of the screen
+            p = panel[n] if n < len(panel) else None
+            cell = (PANEL_STYLE[p.kind] if p else PANEL_BASE) + " " + pad(p.text if p else "", pw - 1) + RESET
             text = ansi(stamped(body[n]), right) if n < len(body) else ""
             out.append(cell + DIM + SEPARATOR + RESET + text)
         return out

@@ -4,6 +4,7 @@ import unittest
 
 from monpitor import queuepanel as qp
 from monpitor.config import load
+from monpitor import console
 from monpitor.console import ConsoleRenderer
 from monpitor.logsource import LineBuffer
 
@@ -93,29 +94,40 @@ class ParsingTests(Fixture):
 
 
 class PanelTests(unittest.TestCase):
-    def items(self, n_done, n_pending=2, running=True):
-        out = [qp.Item(f"d{i}", "blackbox", qp.DONE) for i in range(n_done)]
-        if running:
-            out.append(qp.Item("run", "blackbox", qp.RUNNING))
-        out += [qp.Item(f"p{i}", "blackbox") for i in range(n_pending)]
-        return out
+    def done(self, n, host="blackbox"):
+        return [qp.Item(f"d{i:02d}", host, qp.DONE, f"20261201-{i:06d}") for i in range(n)]
 
-    def test_everything_fits(self):
-        lines = qp.panel_lines(self.items(2), 20)
-        self.assertEqual([l.kind for l in lines], ["host", "done", "done", "running", "pending", "pending"])
+    def test_order_done_then_running_then_pending(self):
+        items = [qp.Item("p0", "blackbox"), qp.Item("run", "blackbox", qp.RUNNING)] + self.done(2)
+        lines = qp.panel_lines(items, 20)
+        self.assertEqual([l.kind for l in lines], ["done", "done", "running", "pending"])
+        self.assertEqual(len([l for l in lines if l.text.startswith("x")]), 2)
 
-    def test_trims_oldest_done_and_counts_hidden(self):
-        lines = qp.panel_lines(self.items(10), 6)
-        self.assertEqual(len(lines), 6)
-        self.assertEqual(lines[0].text, "blackbox (+8 done)")
-        self.assertEqual([l.text for l in lines[1:3]], ["x d8", "x d9"])
-        self.assertTrue(any(l.kind == "running" for l in lines))
-        self.assertEqual(sum(l.kind == "pending" for l in lines), 2)
+    def test_history_limit_keeps_the_newest_ten(self):
+        lines = qp.panel_lines(self.done(25), 40)
+        self.assertEqual([l.text for l in lines], [f"x d{i:02d}" for i in range(15, 25)])
+        self.assertEqual(len(qp.panel_lines(self.done(25), 40, history=3)), 3)
+        self.assertEqual(qp.panel_lines(self.done(25), 40, history=0), [])
 
-    def test_running_and_pending_survive_zero_spare(self):
-        lines = qp.panel_lines(self.items(50), 4)
-        self.assertEqual([l.kind for l in lines], ["host", "running", "pending", "pending"])
-        self.assertIn("+50 done", lines[0].text)
+    def test_no_row_spent_on_hidden_count(self):
+        lines = qp.panel_lines(self.done(30) + [qp.Item("r", "blackbox", qp.RUNNING)], 40)
+        self.assertEqual(len(lines), 11)
+        self.assertFalse(any("done)" in l.text or "+" in l.text for l in lines))
+
+    def test_sorted_by_time_newest_last_across_hosts(self):
+        items = [qp.Item("a", "blackbox", qp.DONE, "20261203-010000"),
+                 qp.Item("b", "tbot", qp.DONE, "20261201-010000"),
+                 qp.Item("c", "blackbox", qp.DONE, "20261202-010000")]
+        self.assertEqual([l.text for l in qp.panel_lines(items, 10)], ["x tbot:b", "x c", "x a"])
+
+    def test_missing_times_go_first_in_queue_order(self):
+        items = [qp.Item("t", "blackbox", qp.DONE, "20261201-010000"),
+                 qp.Item("n1", "blackbox", qp.DONE), qp.Item("n2", "blackbox", qp.DONE)]
+        self.assertEqual([l.text for l in qp.panel_lines(items, 10)], ["x n1", "x n2", "x t"])
+
+    def test_running_and_pending_survive_few_rows(self):
+        lines = qp.panel_lines(self.done(50) + [qp.Item("r", "blackbox", qp.RUNNING), qp.Item("p", "blackbox")], 2)
+        self.assertEqual([l.kind for l in lines], ["running", "pending"])
 
     def test_running_stays_visible_when_rows_too_few(self):
         items = [qp.Item(f"p{i}", "blackbox") for i in range(10)] + [qp.Item("r", "blackbox", qp.RUNNING)]
@@ -128,18 +140,35 @@ class PanelTests(unittest.TestCase):
 
     def test_long_project_is_shortened_not_the_run_name(self):
         lines = qp.panel_lines([qp.Item("dont-forget-blackbox/07-venue-lookup", "blackbox")], 5, 28)
-        self.assertTrue(lines[1].text.endswith("/07-venue-lookup"))
-        self.assertLessEqual(len(lines[1].text), 28)
+        self.assertTrue(lines[0].text.endswith("/07-venue-lookup"))
+        self.assertLessEqual(len(lines[0].text), 28)
 
-    def test_groups_by_host_in_known_order(self):
-        items = [qp.Item("a", "tbot"), qp.Item("b", "blackbox"), qp.Item("c", "odd")]
-        heads = [l.text for l in qp.panel_lines(items, 20) if l.kind == "host"]
-        self.assertEqual(heads, ["blackbox", "tbot", "odd"])
+
+class FinishTimeTests(Fixture):
+    def test_times_come_from_report_folder_names(self):
+        write(self.root, "reports/20261101-010000/bd__05-x.md")
+        write(self.root, "reports/20261105-020000/bd__05-x.md")  # re-run: newest wins
+        write(self.root, "reports/20261102-030000/00-first.md")  # queue.txt run: no project part
+        write(self.root, "reports/tbot-20261103-040000/proj__01-a.md")
+        write(self.root, "reports/20261103-040000/proj__01-a.md")  # other host's name clash: ignored
+        write(self.root, "reports/notes/bd__05-x.md")
+        items = self.by_name()
+        self.assertEqual(items["bd/05-x"].finished, "20261105-020000")
+        self.assertEqual(items["00-first"].finished, "20261102-030000")
+        self.assertEqual(items["proj/01-a"].finished, "20261103-040000")
+
+    def test_missing_reports_give_no_time_and_sort_first(self):
+        write(self.root, "reports/20261105-020000/bd__05-x.md")
+        items = self.by_name()
+        self.assertEqual(items["00-first"].finished, "")
+        lines = qp.panel_lines([items["bd/05-x"], items["00-first"]], 10)
+        self.assertEqual([l.text for l in lines], ["x 00-first", "x bd/05-x"])
 
 
 class ConsoleTests(unittest.TestCase):
     def test_config_default_and_off(self):
         self.assertEqual(load(None).queue_panel_width, 30)
+        self.assertEqual(load(None).queue_panel_history, 10)
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "m.toml")
             with open(p, "w") as f:
@@ -168,10 +197,21 @@ class ConsoleTests(unittest.TestCase):
         import re
         out = self.render(160, 30)
         self.assertIn("a/02-now", out)
-        self.assertIn("\x1b[1;7m", out)  # highlight
+        self.assertIn(console.HIGHLIGHT, out)
         for line in out.split("\n"):
             plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line)
             self.assertLessEqual(len(plain), 159)
+
+    def test_panel_style_is_inverted_light_background(self):
+        # Every panel style (and the empty rows) has the light background 47 and dark or blue text,
+        # never the normal light-on-dark of the log area; running and done differ from pending.
+        for style in console.PANEL_STYLE.values():
+            self.assertIn(";47m", style)
+        self.assertEqual(len(set(console.PANEL_STYLE.values())), 3)
+        self.assertIn("1;", console.PANEL_STYLE[qp.RUNNING])
+        out = self.render(160, 30)
+        self.assertGreaterEqual(out.count(console.PANEL_BASE), 8)  # blank rows are light too
+        self.assertNotIn("\x1b[1;7m", out)
 
     def test_panel_off_or_too_narrow(self):
         self.assertNotIn("a/02-now", self.render(160, 0))

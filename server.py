@@ -53,7 +53,7 @@ class Monitor:
     def __init__(self, cfg):
         self.cfg = cfg
         self.buffer = LineBuffer(cfg.buffer_lines)
-        self.console = ConsoleRenderer(cfg.tty, self.buffer, cfg.queue_panel_width) if cfg.console else None
+        self.console = ConsoleRenderer(cfg.tty, self.buffer, cfg.queue_panel_width, cfg.queue_panel_history) if cfg.console else None
         self.watcher = TargetWatcher(cfg, self.set_view, self.set_queue)
         self.queue = []
         self.tail = None
@@ -124,7 +124,7 @@ class Monitor:
             "note": v.note if v else "",
             "state": self.state,
             "casting": self.casting,
-            "queue": [{"text": l.text, "kind": l.kind} for l in panel_lines(self.queue, WEB_PANEL_ROWS)]
+            "queue": [{"text": l.text, "kind": l.kind} for l in panel_lines(self.queue, WEB_PANEL_ROWS, history=self.cfg.queue_panel_history)]
                      if self.cfg.queue_panel_width else [],
             "repo_error": self.watcher.error,
             # When the log last got a line (Pi clock) and the Pi's time now, so the
