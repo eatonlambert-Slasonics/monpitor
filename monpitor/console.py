@@ -26,7 +26,9 @@ YELLOW = "\x1b[1;33m"
 # The panel is the log area in reverse: black text on the light grey background
 # (colour 47 is the console's light grey, the same colour the log text normally is).
 PANEL_BASE = "\x1b[0;30;47m"    # pending
-HIGHLIGHT = "\x1b[1;34;47m"     # running: bold bright blue on light grey, plus the > marker
+# running: pure black, plus the > marker. No bold (1): the Linux console draws bold black
+# as dark grey with the same glyphs, which would look like a done row.
+HIGHLIGHT = "\x1b[0;30;47m"
 PANEL_DONE = "\x1b[1;30;47m"    # done: dark grey on light grey
 PANEL_HEADER = "\x1b[1;4;30;47m"  # project header: bold underlined black on light grey
 PANEL_STYLE = {HEADER: PANEL_HEADER, RUNNING: HIGHLIGHT, DONE: PANEL_DONE, PENDING: PANEL_BASE}

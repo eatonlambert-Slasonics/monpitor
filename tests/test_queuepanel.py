@@ -239,15 +239,31 @@ class ConsoleTests(unittest.TestCase):
 
     def test_panel_style_is_inverted_light_background(self):
         # Every panel style (and the empty rows) has the light background 47 and dark or blue text,
-        # never the normal light-on-dark of the log area; running and done differ from pending.
+        # never the normal light-on-dark of the log area; done differs from pending.
         for style in console.PANEL_STYLE.values():
             self.assertIn(";47m", style)
-        self.assertEqual(len(set(console.PANEL_STYLE.values())), 4)
+        self.assertEqual(len(set(console.PANEL_STYLE.values())), 3)  # running shares pending's black
         self.assertIn("4;", console.PANEL_STYLE[qp.HEADER])
-        self.assertIn("1;", console.PANEL_STYLE[qp.RUNNING])
         out = self.render(160, 30)
         self.assertGreaterEqual(out.count(console.PANEL_BASE), 8)  # blank rows are light too
         self.assertNotIn("\x1b[1;7m", out)
+
+    def test_running_row_is_pure_black_and_done_is_grey(self):
+        # On the Linux console bold (1) turns black into dark grey, so black means no 1 and no 2.
+        def codes(kind):
+            return console.PANEL_STYLE[kind][2:-1].split(";")
+
+        self.assertEqual(codes(qp.RUNNING), ["0", "30", "47"])
+        self.assertEqual(codes(qp.DONE), ["1", "30", "47"])
+        out = self.render(160, 30)
+        self.assertIn(console.HIGHLIGHT + "   > 02-now", out)
+
+    def test_web_running_row_is_bold_black(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static", "index.html")
+        with open(path) as f:
+            css = f.read()
+        self.assertIn("#queue .q-running { color:#000; font-weight:bold; }", css)
+        self.assertIn("#queue .q-done { color:#666; }", css)
 
     def test_panel_off_or_too_narrow(self):
         self.assertNotIn("02-now", self.render(160, 0))
