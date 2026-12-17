@@ -14,7 +14,10 @@ Formats follow overnight-runs' runs.py:
 * Finished time: the newest ``reports/[<host>-]YYYYMMDD-HHMMSS/`` folder holding
   ``<project>__<stem>.md`` (or ``<name>.md`` for queue.txt runs). The folder name is
   the start of that overnight pass, so it is the best time the clone holds; no
-  network is used. Runs with no such report have no time and sort first.
+  network is used. run.sh pushes that folder only at the end of the pass, so a done
+  run with no report yet takes the stamp of the ``Reports:`` line in the host's
+  STATUS file if it is listed under ``## This pass``; that list also gives the
+  finish order within the stamp. Runs with neither have no time and sort first.
 * Running: the first word of ``- **Now:**`` in the host's STATUS file, while its
   ``- **State:**`` is running or deploying.
 
@@ -53,6 +56,7 @@ class Item:
     host: str
     state: str = PENDING
     finished: str = ""  # "YYYYMMDD-HHMMSS" of the report folder, "" if unknown
+    order: int = 0  # 1-based place in STATUS "This pass", to order runs sharing a stamp
 
 
 @dataclass
@@ -154,6 +158,30 @@ def running_name(repo, host):
 REPORT_DIR_RE = re.compile(r"^(?:([a-z0-9]+)-)?(\d{8}-\d{6})$")
 
 
+REPORTS_RE = re.compile(r"^\s*-\s*\*\*Reports:\*\*\s*(?:reports/)?([^/\s]+)", re.M)
+
+
+def this_pass(repo, host):
+    """(stamp, {run name: 1-based position}) from a host's STATUS file, or ("", {})."""
+    fname = STATUS_FILES.get(host)
+    if not fname:
+        return "", {}
+    text = read_text(os.path.join(repo, fname))
+    reports = REPORTS_RE.search(text)
+    folder = REPORT_DIR_RE.match(reports.group(1)) if reports else None
+    if not folder:
+        return "", {}
+    order, inside = {}, False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside = line.strip() == "## This pass"
+        elif inside and line.startswith("- "):
+            words = line[2:].split()
+            if words:
+                order[words[0]] = len(order) + 1
+    return folder.group(2), order
+
+
 def finish_times(repo):
     """{(host, run name): newest report folder stamp}, from reports/ folder names."""
     out = {}
@@ -187,16 +215,22 @@ def load_queue(repo):
     except Exception as e:  # a bad file must not break the display
         warn_once(f"Could not read the queue: {e}")
         return []
-    done, running = {}, {}
+    done, running, passes = {}, {}, {}
     for host in {i.host for i in items}:
         if host not in done:
             done[host] = set(read_names(os.path.join(repo, completed_file(host))))
             running[host] = running_name(repo, host)
+            passes[host] = this_pass(repo, host)
     times = finish_times(repo)
     for i in items:
         if i.name in done[i.host]:
             i.state = DONE
             i.finished = times.get((i.host, i.name.replace("/", "__")), "") or times.get((i.host, i.name), "")
+            stamp, order = passes[i.host]
+            if i.name in order:
+                i.finished = i.finished or stamp
+                if i.finished == stamp:
+                    i.order = order[i.name]
         elif i.name == running[i.host]:
             i.state = RUNNING
     return items
@@ -225,7 +259,8 @@ def panel_lines(items, rows, width=None, history=10):
     """Lay out at most ``rows`` lines, oldest at the top, newest at the bottom.
 
     Order: the last ``history`` done runs (all hosts) by finish time, oldest
-    first; runs with no known time come before the timed ones. Then running
+    first (same stamp: STATUS "This pass" order); runs with no known time come
+    before the timed ones. Then running
     items, then pending ones in queue order. Older done runs are dropped without
     a count. Each run shows only its prompt name (``x 92-name``), indented under a
     header row with the project folder name; a header is inserted whenever the
@@ -238,7 +273,7 @@ def panel_lines(items, rows, width=None, history=10):
     """
     done = [i for i in items if i.state == DONE]
     # sorted() is stable: ties and untimed runs keep queue order ("" sorts first).
-    done = sorted(done, key=lambda i: i.finished)
+    done = sorted(done, key=lambda i: (i.finished, i.order))
     done = done[max(0, len(done) - history):] if history > 0 else []
     many = len({i.host for i in items}) > 1
     ordered = done + [i for i in items if i.state == RUNNING] + [i for i in items if i.state == PENDING]

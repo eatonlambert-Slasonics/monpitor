@@ -199,6 +199,52 @@ class FinishTimeTests(Fixture):
         self.assertEqual([l.text for l in lines], ["x 00-first", "bd", "  x 05-x"])
 
 
+def pass_status(state, reports, ran, now=""):
+    out = status(state) + f"- **Reports:** reports/{reports}/\n"
+    out += f"- **Now:** {now}\n" if now else ""
+    return out + "\n## This pass\n\n" + "".join(f"- {n} (sonnet/medium): done (18:20-18:23)\n" for n in ran)
+
+
+class ThisPassTests(Fixture):
+    def older_runs(self):
+        names = [f"bd/{i:02d}-old" for i in range(10, 20)]
+        for i, n in enumerate(names):
+            write(self.root, f"prompts/{n}.md")
+            write(self.root, f"reports/20261201-{i:06d}/{n.replace('/', '__')}.md")
+        return names
+
+    def test_just_finished_run_is_the_last_done_row_above_the_running_one(self):
+        names = self.older_runs()
+        write(self.root, "prompts/bd/01-a.md")  # first in queue order
+        write(self.root, "prompts/bd/02-b.md")
+        write(self.root, "completed.txt", "\n".join(names + ["bd/01-a"]))
+        write(self.root, "STATUS.md", pass_status("Running", "20261216-182003", ["bd/01-a"],
+                                                  "bd/02-b on sonnet/medium (started 18:23)"))
+        write(self.root, "STATUS-tbot.md", status("Finished"))
+        items = [i for i in qp.load_queue(self.root) if i.name.startswith("bd/")]
+        rows = [l.text.strip() for l in qp.panel_lines(items, 40) if l.kind in ("done", "running")]
+        self.assertEqual(rows[-2:], ["x 01-a", "> 02-b"])
+        self.assertEqual(len(rows), 11)
+
+    def test_finish_order_within_a_stamp_even_after_one_report_arrives(self):
+        write(self.root, "STATUS.md", pass_status("Running", "20261216-182003", ["bd/05-x", "00-first"]))
+        write(self.root, "reports/20261216-182003/00-first.md")
+        items = self.by_name()
+        lines = qp.panel_lines([items["00-first"], items["bd/05-x"]], 10)
+        self.assertEqual([l.text.strip() for l in lines if l.kind == "done"], ["x 05-x", "x 00-first"])
+
+    def test_finished_status_without_report_folder_and_host_prefix(self):
+        write(self.root, "STATUS-tbot.md", pass_status("Finished", "tbot-20261216-003002", ["proj/01-a"]))
+        self.assertEqual(self.by_name()["proj/01-a"].finished, "20261216-003002")
+
+    def test_report_folder_time_wins_and_unlisted_runs_stay_untimed(self):
+        write(self.root, "STATUS.md", pass_status("Finished", "20261216-182003", ["bd/05-x"]))
+        write(self.root, "reports/20261101-010000/bd__05-x.md")
+        items = self.by_name()
+        self.assertEqual(items["bd/05-x"].finished, "20261101-010000")
+        self.assertEqual(items["00-first"].finished, "")
+
+
 class ConsoleTests(unittest.TestCase):
     def test_config_default_and_off(self):
         self.assertEqual(load(None).queue_panel_width, 30)
