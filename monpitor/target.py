@@ -13,6 +13,7 @@ seconds, so a new target shows within about one poll interval.
 """
 
 import asyncio
+import collections
 import logging
 import os
 import re
@@ -40,6 +41,9 @@ GIT_SSH = (
 MAX_BACKOFF = 30  # seconds between checks after repeated failures
 DROP_CONNECTION_AFTER = 3  # failures in a row before the shared ssh connection is closed
 GIT_TIMEOUT = 60  # a git call that takes longer is killed and counts as a failure
+TERM_GRACE = 5  # seconds a timed-out git gets after SIGTERM before SIGKILL
+STALE_LOCK_AGE = 600  # a git lock file older than this was left by a dead process
+GIT_LOCKS = ("shallow.lock", "index.lock", "HEAD.lock", "packed-refs.lock")  # plus refs/**/*.lock
 TS_RE = re.compile(r"(\d{8}-\d{6})$")
 # run.sh writes "- **State:** Running" (or Deploying) while a pass is going, and
 # Finished / Stopped (blocked) / ... when it ends. "- **Now:** ..." says what it is doing.
@@ -246,25 +250,83 @@ def next_delay(poll, failures):
     return min(poll * 2 ** (failures - 1), max(poll, MAX_BACKOFF))
 
 
+_running = collections.Counter()  # git processes of this service, by real cwd
+
+
+def lock_files(checkout):
+    """Lock files git may have left in this checkout's own .git folder.
+
+    Symlinked folders are not followed, so nothing outside it is listed.
+    """
+    git_dir = os.path.join(checkout, ".git")
+    if os.path.islink(git_dir):
+        return []
+    paths = [os.path.join(git_dir, name) for name in GIT_LOCKS]
+    refs = os.path.join(git_dir, "refs")
+    if not os.path.islink(refs):
+        for root, _, names in os.walk(refs):
+            paths += [os.path.join(root, n) for n in names if n.endswith(".lock")]
+    return [p for p in paths if os.path.lexists(p)]
+
+
+def remove_locks(checkout, reason, min_age=0):
+    """Delete the checkout's lock files that are at least min_age seconds old."""
+    for path in lock_files(checkout):
+        try:
+            if min_age and time.time() - os.lstat(path).st_mtime < min_age:
+                continue
+            os.remove(path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            log.warning("Could not remove git lock %s: %s", path, e)
+            continue
+        log.warning("Removed git lock %s (%s)", path, reason)
+
+
+def remove_stale_locks(checkout):
+    """Clear locks left by a crash or reboot, unless one of our git calls is running there."""
+    if not _running[os.path.realpath(checkout)]:
+        remove_locks(checkout, "stale", STALE_LOCK_AGE)
+
+
+async def stop_process(proc):
+    """SIGTERM first, so git can remove its own locks; SIGKILL if it stays."""
+    try:
+        proc.terminate()
+        await asyncio.wait_for(proc.wait(), TERM_GRACE)
+    except ProcessLookupError:
+        pass
+    except asyncio.TimeoutError:
+        proc.kill()
+    await proc.wait()
+
+
 async def run_git(args, cwd, timeout=GIT_TIMEOUT, program="git"):
     """Run git and return its stdout.
 
     stderr goes to a temp file, not a pipe: the shared ssh connection
     (ControlPersist) is a background process that can inherit git's stderr,
     and reading a pipe it holds open would wait until it exits, minutes later.
-    The timeout stops any other hang from freezing the display.
+    The timeout stops any other hang from freezing the display. A timed-out
+    command also has the lock files in cwd's .git removed.
     """
+    key = os.path.realpath(cwd) if cwd else None
     with tempfile.TemporaryFile() as errf:
         proc = await asyncio.create_subprocess_exec(
             program, *args, cwd=cwd, env=git_env(),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=errf,
         )
+        _running[key] += 1
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await stop_process(proc)
+            if cwd:
+                remove_locks(cwd, f"git {args[0]} timed out")
             raise RuntimeError(f"git {' '.join(args)}: no answer after {timeout:g}s")
+        finally:
+            _running[key] -= 1
         errf.seek(0)
         err = errf.read().decode(errors="replace").strip()
     if proc.returncode != 0:
@@ -320,6 +382,7 @@ class TargetWatcher:
 
     async def refresh(self, force=False):
         """Pull if the remote moved, then recompute the view."""
+        remove_stale_locks(self.repo)
         await self.ensure_clone()
         out = await self.git("ls-remote", "origin", f"refs/heads/{self.cfg.branch}")
         head = out.split()[0] if out else None
